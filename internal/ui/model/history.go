@@ -10,6 +10,10 @@ import (
 	"github.com/charmbracelet/crush/internal/message"
 )
 
+// promptHistoryLimit matches the LIMIT on the prompt history queries in the
+// message service.
+const promptHistoryLimit = 200
+
 // promptHistoryLoadedMsg is sent when prompt history is loaded.
 type promptHistoryLoadedMsg struct {
 	messages []string
@@ -35,14 +39,75 @@ func (m *UI) loadPromptHistory() tea.Cmd {
 
 		texts := make([]string, 0, len(messages))
 		for _, msg := range messages {
-			if text := msg.Content().Text; text != "" {
-				texts = append(texts, text)
-			}
-			for _, sc := range msg.ShellCommands() {
-				texts = append(texts, "!"+sc.Command)
-			}
+			texts = append(texts, promptHistoryEntries(msg)...)
 		}
 		return promptHistoryLoadedMsg{messages: texts}
+	}
+}
+
+// promptHistoryEntries returns the history entries a stored user message
+// contributes: its prompt text, or the bang commands it ran. Hidden
+// continuations are skipped, as the user never typed them.
+func promptHistoryEntries(msg message.Message) []string {
+	var entries []string
+	if text := msg.Content(); text.Text != "" && !text.Hidden {
+		entries = append(entries, text.Text)
+	}
+	for _, sc := range msg.ShellCommands() {
+		if sc.Command != "" {
+			entries = append(entries, "!"+sc.Command)
+		}
+	}
+	return entries
+}
+
+// recordPromptHistory puts a just-submitted prompt at the front of the
+// history right away. The agent stores the message asynchronously, so a
+// reload at submit time would race that write and leave the entry missing.
+func (m *UI) recordPromptHistory(prompt string) {
+	if prompt == "" {
+		return
+	}
+	m.promptHistory.messages = append([]string{prompt}, m.promptHistory.messages...)
+	m.promptHistory.pending = append([]string{prompt}, m.promptHistory.pending...)
+	// Submitting ends any recall in progress; the next up arrow starts
+	// again from the prompt that was just sent.
+	m.promptHistory.index = -1
+	m.promptHistory.draft = ""
+	m.trimPromptHistory()
+}
+
+// confirmPromptHistory drops a submitted prompt from the pending list once
+// the message shows up in the store, so a later reload does not duplicate it.
+func (m *UI) confirmPromptHistory(prompt string) {
+	// Pending prompts are newest first, so scan from the oldest.
+	for i := len(m.promptHistory.pending) - 1; i >= 0; i-- {
+		if m.promptHistory.pending[i] == prompt {
+			m.promptHistory.pending = append(m.promptHistory.pending[:i], m.promptHistory.pending[i+1:]...)
+			return
+		}
+	}
+}
+
+// applyPromptHistory replaces the history with what the store returned.
+// Prompts submitted while the query ran are newer than anything it returned
+// and are not stored yet, so they stay in front of the list.
+func (m *UI) applyPromptHistory(messages []string) {
+	merged := make([]string, 0, len(m.promptHistory.pending)+len(messages))
+	merged = append(merged, m.promptHistory.pending...)
+	merged = append(merged, messages...)
+	m.promptHistory.messages = merged
+	m.promptHistory.index = -1
+	m.promptHistory.draft = ""
+	m.trimPromptHistory()
+}
+
+func (m *UI) trimPromptHistory() {
+	if len(m.promptHistory.messages) > promptHistoryLimit {
+		m.promptHistory.messages = m.promptHistory.messages[:promptHistoryLimit]
+	}
+	if len(m.promptHistory.pending) > promptHistoryLimit {
+		m.promptHistory.pending = m.promptHistory.pending[:promptHistoryLimit]
 	}
 }
 

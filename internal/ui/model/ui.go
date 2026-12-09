@@ -599,8 +599,11 @@ type UI struct {
 	nerdFonts bool
 
 	// Prompt history for up/down navigation through previous messages.
+	// Pending holds prompts recorded locally that the store has not
+	// confirmed yet, newest first.
 	promptHistory struct {
 		messages []string
+		pending  []string
 		index    int
 		draft    string
 	}
@@ -1277,9 +1280,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 	case promptHistoryLoadedMsg:
-		m.promptHistory.messages = msg.messages
-		m.promptHistory.index = -1
-		m.promptHistory.draft = ""
+		m.applyPromptHistory(msg.messages)
 
 	case closeDialogMsg:
 		m.dialog.CloseFrontDialog()
@@ -1331,6 +1332,17 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		switch msg.Type {
 		case pubsub.CreatedEvent:
 			cmds = append(cmds, m.appendSessionMessage(msg.Payload))
+			// A prompt is in the store now, so reconcile the prompt
+			// history with it instead of trusting the copy recorded at
+			// submit time.
+			if msg.Payload.Role == message.User {
+				if entries := promptHistoryEntries(msg.Payload); len(entries) > 0 {
+					for _, entry := range entries {
+						m.confirmPromptHistory(entry)
+					}
+					cmds = append(cmds, m.loadPromptHistory())
+				}
+			}
 			// A new message is a run boundary — a user prompt starting
 			// a turn or the agent replying/dequeueing. Drop the
 			// memoized busy state and re-fetch it and the queue
@@ -3734,6 +3746,7 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 					m.setEditorPrompt(m.permModeCached())
 					m.randomizePlaceholders()
 					m.historyReset()
+					m.recordPromptHistory("!" + value)
 					return tea.Batch(m.runShellCommand(value))
 				}
 
@@ -3751,7 +3764,7 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 				m.randomizePlaceholders()
 				m.historyReset()
 
-				return tea.Batch(m.sendMessage(value, attachments...), m.loadPromptHistory())
+				return m.sendMessage(value, attachments...)
 			case key.Matches(msg, m.keyMap.Chat.NewSession):
 				if !m.hasSession() {
 					break
@@ -5883,6 +5896,12 @@ func (m *UI) sendMessageInternal(content string, hidden bool, attachments ...mes
 	}
 	if loadCmd != nil {
 		cmds = append(cmds, loadCmd)
+	}
+
+	// Recall the prompt at once: the store write that makes it available
+	// from the database happens later, once the agent accepts the run.
+	if !hidden {
+		m.recordPromptHistory(strings.TrimSpace(content))
 	}
 
 	// A queued prompt belongs in the queue pill and keeps the running
